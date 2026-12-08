@@ -4,7 +4,7 @@ go 1.27.4
 
 require (
 	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/fsnotify/fsnotify v1.10.1
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
