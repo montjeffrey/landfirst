@@ -1,0 +1,11 @@
+{
+  "context_servers": {
+    "landfirst": {
+      "command": "landfirst",
+      "args": [
+        "mcp"
+      ],
+      "env": {}
+    }
+  }
+}

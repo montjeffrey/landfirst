@@ -60,6 +60,10 @@ landfirst -plain     # one-shot text report; pipeable
 landfirst -json      # the whole snapshot, for scripts and agents
 landfirst -no-probe  # skip conflict probing (much faster on big repos)
 landfirst -version   # print the version
+
+landfirst serve -stdio   # JSON-RPC 2.0 over stdio, for editor integrations
+landfirst mcp            # read-only MCP tools server, for MCP clients
+landfirst zed init       # wire this repository into the Zed editor (docs/zed.md)
 ```
 
 Tuning:
