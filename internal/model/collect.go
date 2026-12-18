@@ -136,6 +136,13 @@ func canonical(path string) string {
 // foldedPath is canonical, lower-cased where the filesystem ignores case.
 // Windows and macOS do by default; treating a case-sensitive volume as
 // case-insensitive can only make the nesting check refuse more, never less.
+// SamePath reports whether a and b name the same location once both are
+// canonicalised (symlinks, junctions, short names, case where the
+// filesystem ignores it).
+func SamePath(a, b string) bool {
+	return foldedPath(a) == foldedPath(b)
+}
+
 func foldedPath(path string) string {
 	c := canonical(path)
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
@@ -262,6 +269,14 @@ func resolveGitPath(try tryFunc, dir string, args ...string) string {
 		p = filepath.Join(dir, p)
 	}
 	return p
+}
+
+// ReadWorktreeState reads the worktree at path the way a snapshot does: its
+// uncommitted changes and any unfinished rebase/merge/cherry-pick/revert/bisect.
+// try runs git. A caller that must not read a failed git call as "clean" passes
+// a try that records the failure.
+func ReadWorktreeState(try func(dir string, args ...string) string, path string) (DirtyState, InProgressOp) {
+	return dirtyStateWith(try, path), worktreeOp(try, path)
 }
 
 // worktreeOp resolves a worktree's own gitdir - .git/worktrees/<name> for a

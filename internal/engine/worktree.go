@@ -50,6 +50,8 @@ type worktreeService struct {
 // add -b` never does that on its own.
 func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddRequest) (*protocol.ExecuteResult, error) {
 	e := w.e
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 
 	path := req.Path
 	if path == "" {
@@ -84,6 +86,18 @@ func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddReque
 	// git will actually create, and hand git that same absolute path.
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(e.repo.Root, path)
+	}
+
+	// A UNC share or a \\?\ device path puts the worktree on another
+	// machine or outside normal path handling; git then distrusts it
+	// ("dubious ownership") and landfirst cannot manage it afterwards. The
+	// repository root itself is not "nested" to LocationRisk (the main
+	// worktree lives there), but a new worktree there is never right.
+	if vol := filepath.VolumeName(path); strings.HasPrefix(vol, `\\`) || strings.HasPrefix(vol, "//") {
+		return nil, fmt.Errorf("%w: %s is a network or device path", ErrUnsafeWorktreePath, path)
+	}
+	if model.SamePath(path, e.repo.Root) {
+		return nil, fmt.Errorf("%w: %s is the repository itself", ErrUnsafeWorktreePath, path)
 	}
 
 	// Only cloud/nested are the plan's own refusal criteria ("refuse a path
@@ -151,7 +165,11 @@ func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddReque
 		if startAt == "" {
 			startAt = snap.Repo.BaseRef
 		}
-		argv = append(argv, "-b", req.Branch, path, startAt)
+		// --no-track: started from a remote-tracking ref (BaseRef usually is
+		// one), -b would otherwise make the new branch track the base branch
+		// on the remote - origin/main - instead of nothing. Track below sets
+		// the upstream deliberately, when the branch is already published.
+		argv = append(argv, "--no-track", "-b", req.Branch, path, startAt)
 	} else {
 		argv = append(argv, path, req.Branch)
 	}
@@ -161,7 +179,9 @@ func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddReque
 	out, runErr := git.RunCtx(ctx, e.repo.Root, nil, argv...)
 	result := runResult(argv, e.repo.Root, out, runErr)
 	if runErr != nil {
-		result.Revision = snap.Revision // nothing changed
+		// Refreshed, not assumed unchanged: a failed `worktree add -b` can
+		// still have created the branch before it gave up.
+		e.refreshInto(ctx, result)
 		return result, nil
 	}
 
@@ -174,7 +194,9 @@ func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddReque
 				// otherwise sit unpublished-looking despite already existing
 				// on the remote.
 				if _, err := git.RunCtx(ctx, path, nil, "branch", "--set-upstream-to="+remoteBranch); err != nil {
-					return nil, fmt.Errorf("engine: worktree created but failed to set upstream to %s: %w", remoteBranch, err)
+					// The worktree exists now: report it as created, with the
+					// upstream failure beside it, not as a call that failed.
+					result.Note = fmt.Sprintf("worktree created, but setting its upstream to %s failed: %v", remoteBranch, err)
 				}
 			}
 		}
@@ -192,6 +214,8 @@ func (w *worktreeService) Add(ctx context.Context, req protocol.WorktreeAddReque
 // anything `worktree remove` would otherwise silently discard.
 func (w *worktreeService) Remove(ctx context.Context, req protocol.WorktreeRemoveRequest) (*protocol.ExecuteResult, error) {
 	e := w.e
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 	e.mu.RLock()
 	snap := e.snap
 	e.mu.RUnlock()
@@ -222,6 +246,12 @@ func (w *worktreeService) Remove(ctx context.Context, req protocol.WorktreeRemov
 		// ignored files - a .env, a local database, a build cache - which
 		// status does not count as dirt. Refuse when there are any, and when
 		// they cannot be listed: not knowing is not permission.
+		//
+		// "Clean and idle" above is the cached snapshot's word; the deletion
+		// is decided on what is on disk now.
+		if err := recheckWorktree(ctx, *wt); err != nil {
+			return nil, err
+		}
 		if note := w.ignoredFilesNote(ctx, wt.Path); note != "" {
 			return &protocol.ExecuteResult{
 				Ran:      false,
@@ -247,30 +277,28 @@ func (w *worktreeService) Remove(ctx context.Context, req protocol.WorktreeRemov
 	}
 }
 
-// Prune is always safe - it only forgets bookkeeping for worktrees git
-// already knows are gone, never touches a checkout that still exists.
+// Prune forgets the bookkeeping of every worktree whose directory git cannot
+// find; it never touches a checkout that is there. It takes no revision: it
+// acts on what is missing now, not on a worktree the caller picked. A worktree
+// on a drive that is not mounted at the moment looks missing too - `git
+// worktree lock` is what keeps one of those from being forgotten.
 func (w *worktreeService) Prune(ctx context.Context) (*protocol.ExecuteResult, error) {
+	w.e.writeMu.Lock()
+	defer w.e.writeMu.Unlock()
 	return w.runAndSnapshot(ctx, []string{"worktree", "prune"})
 }
 
 // runAndSnapshot runs a worktree-admin argv from the repo root - never from
 // inside a worktree the command might be about to delete - and re-snapshots
-// on success so the caller's next read reflects the mutation. Shared by
+// so the caller's next read reflects the result. Failed runs are refreshed
+// too: a remove that fails partway can already have deleted files. Shared by
 // Remove's prune/remove branches and by Prune itself: all three are "run one
-// command, then the state changed" in exactly the same shape.
+// command, then the state changed" in exactly the same shape. The caller
+// holds e.writeMu.
 func (w *worktreeService) runAndSnapshot(ctx context.Context, argv []string) (*protocol.ExecuteResult, error) {
 	e := w.e
 	out, runErr := git.RunCtx(ctx, e.repo.Root, nil, argv...)
 	result := runResult(argv, e.repo.Root, out, runErr)
-	if runErr != nil {
-		e.mu.RLock()
-		snap := e.snap
-		e.mu.RUnlock()
-		if snap != nil {
-			result.Revision = snap.Revision
-		}
-		return result, nil
-	}
 	e.refreshInto(ctx, result)
 	return result, nil
 }

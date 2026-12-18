@@ -84,6 +84,11 @@ func EncodeJSON(snap *protocol.Snapshot) ([]byte, error) {
 	return escapeJSONControls(buf.Bytes()), nil
 }
 
+// EscapeJSON rewrites encoded JSON so the characters Sanitize keeps off a
+// terminal travel as \uXXXX escapes instead of raw bytes, as EncodeJSON does
+// for a snapshot. The decoded values are unchanged.
+func EscapeJSON(b []byte) []byte { return escapeJSONControls(b) }
+
 func writeU(out *bytes.Buffer, hex string, r rune) {
 	out.WriteString(`\u`)
 	out.WriteByte(hex[r>>12&0xf])
