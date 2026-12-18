@@ -11,11 +11,45 @@ package serve
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
 	"strings"
 )
+
+// maxFrameBytes caps one message body. A landfirst/* request is a few hundred
+// bytes; a larger Content-Length is refused before anything is allocated for it
+// (an unchecked one panicked or exhausted memory: make([]byte, 9e18)).
+const maxFrameBytes = 1 << 20
+
+// maxHeaderLines caps a frame's header block; each line is capped by the
+// reader's buffer (bufio's default, 4 KiB).
+const maxHeaderLines = 32
+
+// frameOrErr is one result of readFrame, passed from readFrames to Run.
+type frameOrErr struct {
+	frame []byte
+	err   error
+}
+
+// readFrames reads frames until an error (EOF included, which it also sends) or
+// until ctx is done. It runs in its own goroutine so Run can stop on ctx while a
+// read is still blocked; a Read on stdin cannot itself be interrupted.
+func readFrames(ctx context.Context, r *bufio.Reader, out chan<- frameOrErr) {
+	for {
+		b, err := readFrame(r)
+		select {
+		case out <- frameOrErr{b, err}:
+		case <-ctx.Done():
+			return
+		}
+		if err != nil {
+			return
+		}
+	}
+}
 
 // writeFrame writes payload as one Content-Length-framed message: a header
 // block terminated by a blank line, then the raw bytes - the plan's own
@@ -41,8 +75,15 @@ func writeFrame(w io.Writer, payload []byte) error {
 func readFrame(r *bufio.Reader) ([]byte, error) {
 	length := -1
 	first := true
-	for {
-		line, err := r.ReadString('\n')
+	for n := 0; ; n++ {
+		if n == maxHeaderLines {
+			return nil, fmt.Errorf("serve: frame header has more than %d lines", maxHeaderLines)
+		}
+		raw, err := r.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			return nil, fmt.Errorf("serve: frame header line longer than %d bytes", r.Size())
+		}
+		line := string(raw)
 		if err != nil {
 			if err == io.EOF && line == "" && first {
 				// Clean shutdown: the stream ended exactly at a frame
@@ -69,6 +110,9 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 			n, err := strconv.Atoi(strings.TrimSpace(value))
 			if err != nil || n < 0 {
 				return nil, fmt.Errorf("serve: invalid Content-Length %q", value)
+			}
+			if n > maxFrameBytes {
+				return nil, fmt.Errorf("serve: Content-Length %d is over the %d-byte limit", n, maxFrameBytes)
 			}
 			length = n
 		}

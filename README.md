@@ -244,6 +244,16 @@ writes. It never rewrites history, never force-pushes, and never acts without a
 confirmation, but it does push, merge, branch, and manage worktrees when you
 ask it to.
 
+`landfirst serve -stdio` is different: it answers whatever program started
+it, an editor or an agent, and that program can call `landfirst/execute` and
+the worktree add, remove and prune methods with no person in the loop. The
+`confirmation` an execute call carries is a hash of the exact command; it
+proves the client is running the command it was given, unchanged, not that
+anyone approved it. Worktree add and remove take a revision but no
+confirmation, and prune takes neither. Every write re-reads the worktree it
+touches first and refuses if it changed, but start `serve -stdio` only from a
+client you trust to make those calls. `landfirst mcp` exposes none of them.
+
 ## History
 
 v0.1 was a Node implementation focused on merge ordering and a commit graph. It

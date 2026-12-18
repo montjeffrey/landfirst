@@ -8,9 +8,14 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/montjeffrey/landfirst/internal/engine"
 )
+
+// maxInFlight caps concurrent requests on one connection.
+const maxInFlight = 16
 
 // Server is the plan's §2.6 landfirst/* JSON-RPC 2.0 protocol over
 // LSP-style Content-Length framing (the P1-4 "serve --stdio" deliverable).
@@ -44,22 +49,33 @@ type Server struct {
 	wMu    sync.Mutex
 	out    io.Writer
 	cancel context.CancelFunc
+
+	subscribed atomic.Bool
+
+	// writeSlots bounds the writes queued on this connection; writeLock runs
+	// them one at a time, so each one's deadline starts when it begins.
+	writeSlots chan struct{}
+	writeLock  sync.Mutex
 }
 
+// maxQueuedWrites caps writes waiting or running on one connection. A write
+// past it is answered at once with codeWritesBusy rather than blocking the
+// read loop, so reads and shutdown are never stuck behind a slow push.
+const maxQueuedWrites = 4
+
+// codeWritesBusy answers a write refused because maxQueuedWrites are queued.
+const codeWritesBusy = -32018
+
 func NewServer(eng engine.Engine, version string) *Server {
-	return &Server{eng: eng, version: version, disp: &dispatcher{eng: eng}}
+	return &Server{eng: eng, version: version, disp: &dispatcher{eng: eng}, writeSlots: make(chan struct{}, maxQueuedWrites)}
 }
 
 // Run reads Content-Length-framed requests from in and writes framed
 // responses (and, after a subscribe, landfirst/changed notifications) to
 // out until in reaches a clean EOF, ctx is canceled, a landfirst/shutdown
 // request arrives, or a write to out fails (a broken pipe is fatal to this
-// connection - there is no one left to answer). Reading in itself is not
-// preemptible by ctx while blocked on a single Read: that is an inherent
-// limit of Go's stdio, the same one every LSP-style stdio server has: ctx
-// is checked between frames, and governs in-flight Engine calls and the
-// subscribe stream, but a client that stops sending without closing stdin
-// keeps this call blocked in readFrame until it does.
+// connection - there is no one left to answer). ctx governs in-flight read
+// calls and the subscribe stream.
 //
 // Each request is dispatched in its own goroutine rather than handled
 // in-line: engine.go's own doc is explicit that a shared *engine serving
@@ -71,12 +87,24 @@ func NewServer(eng engine.Engine, version string) *Server {
 // request order - correct per JSON-RPC 2.0, which correlates by id, not
 // order - and all writes to out go through wMu so two goroutines' bytes can
 // never interleave on the wire.
+//
+// The exceptions: execute and worktree/* (writeMethods) run on a context of their own, with their own deadline, so a
+// client that disconnects or shuts down, or a Ctrl-C, never kills a push, a
+// merge or a worktree removal halfway through - git killed mid-hook leaves
+// files staged with no MERGE_HEAD. Run waits for them before it returns.
+// They run one at a time, at most maxQueuedWrites queued, apart from the
+// maxInFlight cap on reads.
+//
+// The read loop itself runs in its own goroutine, so a canceled ctx (Ctrl-C)
+// ends Run even while that goroutine is still blocked reading stdin.
 func (s *Server) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	s.out = out
 	s.cancel = cancel
 
-	r := bufio.NewReader(in)
+	frames := make(chan frameOrErr)
+	go readFrames(ctx, bufio.NewReader(in), frames)
+	sem := make(chan struct{}, maxInFlight)
 	var wg sync.WaitGroup
 	// Deliberately in this order, not the reverse: defers run LIFO, and a
 	// landfirst/subscribe goroutine (handleSubscribe) blocks in `range ch`
@@ -90,50 +118,110 @@ func (s *Server) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	defer cancel()
 
 	for {
+		var fr frameOrErr
 		select {
 		case <-ctx.Done():
 			return nil
-		default:
+		case fr = <-frames:
 		}
-
-		frame, err := readFrame(r)
-		if err != nil {
-			if errors.Is(err, io.EOF) {
+		if fr.err != nil {
+			if errors.Is(fr.err, io.EOF) {
 				return nil
 			}
-			return err
+			return fr.err
 		}
 
-		var req rpcRequest
-		if err := json.Unmarshal(frame, &req); err != nil {
-			s.writeResponse(nullID, nil, &rpcError{Code: codeParseError, Message: err.Error()})
+		req, rpcErr := parseRequest(fr.frame)
+		if rpcErr != nil {
+			s.writeResponse(req.ID, nil, rpcErr)
 			continue
 		}
-		if req.isNotification() {
-			// landfirst/* defines no client-sent notifications today, but
-			// per JSON-RPC 2.0 §4.1 a Notification (no id) never gets a
-			// reply regardless of method - so this is handled by doing
-			// nothing, not by rejecting it.
-			continue
-		}
-
 		if req.Method == "landfirst/shutdown" {
 			// Answered in-line, on the read loop itself, rather than in its
 			// own goroutine: nothing after this request should be read or
-			// started once it is acknowledged.
-			s.writeResponse(req.ID, struct{}{}, nil)
+			// started once it is acknowledged. Sent as a notification it
+			// still shuts down; it just gets no reply.
+			if !req.isNotification() {
+				s.writeResponse(req.ID, struct{}{}, nil)
+			}
 			return nil
 		}
+		if req.isNotification() {
+			// landfirst/* defines no other client-sent notifications, and per
+			// JSON-RPC 2.0 §4.1 a Notification (no id) never gets a reply
+			// regardless of method - so this is handled by doing nothing,
+			// not by rejecting it.
+			continue
+		}
 
+		// Writes have their own bounded queue and never wait here: one that
+		// finds it full is refused at once, so a hung hook cannot fill the
+		// read slots below and stall snapshot, decide or shutdown.
+		slots := sem
+		if writeMethods[req.Method] {
+			select {
+			case s.writeSlots <- struct{}{}:
+			default:
+				s.writeResponse(req.ID, nil, &rpcError{Code: codeWritesBusy, Message: fmt.Sprintf("%d writes already queued on this connection; retry when one finishes", maxQueuedWrites)})
+				continue
+			}
+			slots = s.writeSlots
+		} else {
+			// At most maxInFlight reads at once: a client that floods the
+			// pipe waits here, on its own reads, instead of growing
+			// goroutines without bound.
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return nil
+			}
+		}
 		wg.Add(1)
 		go func(req rpcRequest) {
 			defer wg.Done()
+			defer func() { <-slots }()
 			s.handle(ctx, req)
 		}(req)
 	}
 }
 
+// writeMethods change the repository. They run on writeContext, never on the
+// connection's own context - see Run.
+var writeMethods = map[string]bool{
+	"landfirst/execute":         true,
+	"landfirst/worktree/add":    true,
+	"landfirst/worktree/remove": true,
+	"landfirst/worktree/prune":  true,
+}
+
+// writeTimeout bounds one write method. It matches the TUI's own opTimeout
+// (internal/tui/model.go): a push through a slow hook or a credential helper
+// needs minutes, not git.DefaultTimeout's 30 seconds.
+const writeTimeout = 5 * time.Minute
+
+// writeContext detaches a write from ctx's cancellation - the client going
+// away must not kill git halfway through - and gives it writeTimeout instead.
+func writeContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+}
+
 func (s *Server) handle(ctx context.Context, req rpcRequest) {
+	defer func() {
+		// One request's bug must not take down the connection, or the other
+		// requests in flight with it.
+		if p := recover(); p != nil {
+			s.writeResponse(req.ID, nil, &rpcError{Code: codeInternalError, Message: fmt.Sprintf("internal error: %v", p)})
+		}
+	}()
+	if writeMethods[req.Method] {
+		// Taken before the deadline starts, so a write that waited behind
+		// another still gets its whole writeTimeout for git.
+		s.writeLock.Lock()
+		defer s.writeLock.Unlock()
+		var cancel context.CancelFunc
+		ctx, cancel = writeContext(ctx)
+		defer cancel()
+	}
 	switch req.Method {
 	case "landfirst/initialize":
 		s.handleInitialize(req)
@@ -196,9 +284,16 @@ func (s *Server) handleInitialize(req rpcRequest) {
 // the connection", per the plan's own subscribe row. This blocks its
 // goroutine for that whole lifetime, which Run's WaitGroup already accounts
 // for.
+//
+// One subscription per connection: a second would deliver every event twice.
 func (s *Server) handleSubscribe(ctx context.Context, req rpcRequest) {
+	if !s.subscribed.CompareAndSwap(false, true) {
+		s.writeResponse(req.ID, nil, &rpcError{Code: codeInvalidRequest, Message: "already subscribed on this connection"})
+		return
+	}
 	ch, err := s.eng.Watch(ctx)
 	if err != nil {
+		s.subscribed.Store(false) // nothing is subscribed; a retry may succeed
 		s.writeResponse(req.ID, nil, toRPCError(err))
 		return
 	}
@@ -221,12 +316,12 @@ func (s *Server) writeNotification(method string, params any) {
 }
 
 func (s *Server) write(v any) {
-	b, err := json.Marshal(v)
+	b, err := encode(v)
 	if err != nil {
 		// Every value passed here is one of this package's own wire structs
 		// or a protocol.* type filled in by dispatch.go from a live Engine
 		// call - none of those can hold a channel/func/unsupported type.
-		// Mirrors engine.go's own revisionOf panic for the same reason.
+		// handle's recover turns this into an internal-error reply.
 		panic(fmt.Sprintf("serve: value is not JSON-encodable: %v", err))
 	}
 	s.wMu.Lock()

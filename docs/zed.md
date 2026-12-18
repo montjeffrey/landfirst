@@ -35,8 +35,8 @@ overwriting" below.
 This is a Zed task that runs the landfirst TUI itself, docked in Zed's own
 terminal panel instead of a scratch shell tab. `reveal: "always"` brings the
 panel forward when you spawn it; `allow_concurrent_runs: false` means
-spawning it again while it's already running focuses the existing run
-instead of starting a second landfirst against the same repo.
+spawning it again while it's already running waits for that run to finish
+instead of starting a second landfirst against the same repo alongside it.
 
 ### Tier 1 - an MCP context server (`.zed/settings.json`)
 
@@ -75,6 +75,12 @@ points, file-level contentions, the commit graph - but it cannot push,
 delete, or otherwise mutate the repo through this path. Execute stays a
 human-confirmed action at the TUI.
 
+**Before you commit `.zed/`:** a committed `.zed/settings.json` registers
+this context server for everyone who opens the repository in Zed, and Zed
+starts whatever `command` it names. Review changes to that file the way you
+would review a script in the repository, or keep `.zed/` out of version
+control.
+
 ## Merging, not overwriting
 
 If `.zed/tasks.json` or `.zed/settings.json` already exist, `zed init`
@@ -99,14 +105,24 @@ and reports the error rather than silently overwriting it - including the
 common case of a `settings.json` that has comments in it, since Zed's own
 settings file tolerates them but `zed init`'s JSON parser does not. Remove
 the comments (or add `context_servers.landfirst` by hand, per the snippet
-above) and run it again.
+above) and run it again. Both files are checked before either is written,
+so a failure leaves both as they were. `zed init` also refuses a `.zed`
+directory, `tasks.json` or `settings.json` that is a symbolic link or a
+junction rather than writing through it.
 
 ## Suggested keymap binding (printed, not written)
 
 `zed init` prints a suggested keybinding for spawning the landfirst task:
 
 ```json
-{ "bindings": { "ctrl-shift-g": ["task::Spawn", { "task_name": "landfirst" }] } }
+[
+  {
+    "bindings": {
+      "ctrl-shift-g": ["task::Spawn", { "task_name": "landfirst" }]
+    },
+    "context": "Workspace"
+  }
+]
 ```
 
 This is printed to your terminal, not written to any file. Zed keymaps live
@@ -114,9 +130,9 @@ in one user-level `keymap.json`, not a project-level file, so a per-repo
 `zed init` has no file of its own it could safely put this in without
 risking one repo's `zed init` silently rewriting bindings that every other
 Zed project also relies on. To use it, open your keymap from Zed's command
-palette (`Cmd/Ctrl-Shift-P` -> "zed: open keymap") and merge the binding
-above into it - change `"ctrl-shift-g"` to whatever key you'd rather use if
-it's already taken.
+palette (`Cmd/Ctrl-Shift-P` -> "zed: open keymap") and add the section
+above to its array (or paste the whole array into an empty keymap) - change
+`"ctrl-shift-g"` to whatever key you'd rather use if it's already taken.
 
 ## What's not here
 

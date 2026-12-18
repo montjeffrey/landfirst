@@ -53,4 +53,14 @@ func TestExecuteReportsTheActionWhenTheRefreshAfterwardsFails(t *testing.T) {
 	if out := f.git(f.dir, "ls-remote", "origin", "refs/heads/feat/pushme"); strings.TrimSpace(out) == "" {
 		t.Fatal("the push should have happened")
 	}
+
+	// The cache still described the repository before the push, so the same
+	// revision used to pass the next Execute's check and run the push again.
+	// It must be dropped instead, and the old revision refused.
+	if snap := eng.(*engine).snap; snap != nil {
+		t.Fatalf("cached snapshot %s kept after a failed refresh", snap.Revision)
+	}
+	if res, err := eng.Execute(ctx, protocol.ExecuteRequest{ActionID: a.ID, Revision: tree.Revision, Confirmation: hex.EncodeToString(sum[:])}); err == nil {
+		t.Fatalf("a second Execute with the pre-push revision ran: %+v", res)
+	}
 }

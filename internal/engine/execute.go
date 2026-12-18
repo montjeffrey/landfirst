@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/montjeffrey/landfirst/internal/git"
 	"github.com/montjeffrey/landfirst/internal/protocol"
@@ -42,6 +43,9 @@ var (
 // anything but ClassManual - that none of the action's preconditions
 // currently fail.
 func (e *engine) Execute(ctx context.Context, req protocol.ExecuteRequest) (*protocol.ExecuteResult, error) {
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+
 	unitID, ok := ownerUnit(req.ActionID)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrActionNotFound, req.ActionID)
@@ -55,6 +59,12 @@ func (e *engine) Execute(ctx context.Context, req protocol.ExecuteRequest) (*pro
 	}
 	action := findAction(tree.Root, req.ActionID)
 	if action == nil {
+		// An action that vanished because the repository changed since the
+		// caller looked (a concurrent push already landed it) is a stale
+		// view, the more useful answer: refresh and look again.
+		if req.Revision != tree.Revision {
+			return nil, fmt.Errorf("%w: %q is gone; have %q, current is %q", ErrStaleRevision, req.ActionID, req.Revision, tree.Revision)
+		}
 		return nil, fmt.Errorf("%w: %q", ErrActionNotFound, req.ActionID)
 	}
 
@@ -91,6 +101,20 @@ func (e *engine) Execute(ctx context.Context, req protocol.ExecuteRequest) (*pro
 		return nil, fmt.Errorf("%w: %s", ErrBlocked, strings.Join(action.Blocked, "; "))
 	}
 
+	// Blocked above was read from the cached snapshot. A leaf that runs in a
+	// worktree (every one attachWorktree covers carries Preconditions) is only
+	// safe while that worktree is still as the snapshot showed it.
+	if len(action.Preconditions) > 0 {
+		wt := worktreeAt(snap, action.Cwd)
+		if wt == nil {
+			// Fail closed: a guarded leaf whose worktree cannot be found
+			// would otherwise run with no live check at all.
+			return nil, fmt.Errorf("%w: worktree %s is no longer in the snapshot", ErrStaleRevision, action.Cwd)
+		}
+		if err := recheckWorktree(ctx, *wt); err != nil {
+			return nil, err
+		}
+	}
 	if err := checkPinnedTip(ctx, action, snap); err != nil {
 		return nil, err
 	}
@@ -122,19 +146,31 @@ func (e *engine) Execute(ctx context.Context, req protocol.ExecuteRequest) (*pro
 // revision on result. A failed refresh must not turn a push or delete that
 // happened into an error return: the outcome is reported as it is and the
 // refresh failure travels beside it.
+//
+// The refresh runs on its own context: the write's context may be the very
+// thing that just expired. If it still fails, the cached snapshot no longer
+// describes the repository, so it is dropped: the next Decide or write takes
+// a fresh one, and a request carrying the pre-action revision is refused as
+// stale instead of passing a check against the old cache.
 func (e *engine) refreshInto(ctx context.Context, result *protocol.ExecuteResult) {
-	newSnap, err := e.Snapshot(ctx, SnapshotOptions{Stage: protocol.StageFull})
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
+	defer cancel()
+	newSnap, err := e.Snapshot(rctx, SnapshotOptions{Stage: protocol.StageFull})
 	if err == nil {
 		result.Revision = newSnap.Revision
 		return
 	}
 	result.RefreshError = err.Error()
-	e.mu.RLock()
+	e.mu.Lock()
 	if e.snap != nil {
 		result.Revision = e.snap.Revision
 	}
-	e.mu.RUnlock()
+	e.snap = nil
+	e.mu.Unlock()
 }
+
+// refreshTimeout bounds the snapshot taken after a write.
+const refreshTimeout = 2 * time.Minute
 
 // ownerUnit recovers the unit ID an action ID was minted from. Action IDs
 // are always "<unitID>/<kind>" (protocol.Action's own doc), and a unit ID
@@ -158,32 +194,46 @@ func confirmationOf(argv []string) string {
 // pushedBranch matches the "refs/heads/<b>:refs/heads/<b>" refspec pushAction builds.
 var pushedBranch = regexp.MustCompile(`^(refs/heads/.+):(refs/heads/.+)$`)
 
-// checkPinnedTip re-reads a pushed branch right before the push runs and refuses
-// when it is no longer at the commit the snapshot showed - the one the user
-// confirmed. The cached snapshot can be minutes old. (The refspec itself stays
-// "branch:branch" rather than "<commit>:branch": git push -u only records an
-// upstream when the source is a branch name.)
+// checkPinnedTip re-reads a pushed or merged branch right before the command
+// runs and refuses when it is no longer at the commit the snapshot showed - the
+// one the user confirmed. The cached snapshot can be minutes old. (The refspec
+// itself stays "branch:branch" rather than "<commit>:branch": git push -u only
+// records an upstream when the source is a branch name. A merge names the
+// branch as refs/heads/<b> for the same readability in its commit message.)
 func checkPinnedTip(ctx context.Context, action *protocol.Action, snap *protocol.Snapshot) error {
-	if len(action.Argv) == 0 || action.Argv[0] != "push" {
+	if len(action.Argv) == 0 {
 		return nil
 	}
-	for _, arg := range action.Argv {
-		m := pushedBranch.FindStringSubmatch(arg)
-		if m == nil || m[1] != m[2] {
-			continue
+	var refs []string
+	switch action.Argv[0] {
+	case "push":
+		for _, arg := range action.Argv {
+			if m := pushedBranch.FindStringSubmatch(arg); m != nil && m[1] == m[2] {
+				refs = append(refs, m[1])
+			}
 		}
+	case "merge":
+		for _, arg := range action.Argv[1:] {
+			if strings.HasPrefix(arg, "refs/heads/") {
+				refs = append(refs, arg)
+			}
+		}
+	default:
+		return nil
+	}
+	for _, ref := range refs {
 		var want string
 		for _, u := range snap.Units {
-			if u.Branch != "" && git.HeadRef(u.Branch) == m[1] {
+			if u.Branch != "" && git.HeadRef(u.Branch) == ref {
 				want = u.HeadFull
 			}
 		}
 		if want == "" {
 			continue
 		}
-		out, err := git.RunCtx(ctx, action.Cwd, nil, "rev-parse", "--verify", "--quiet", m[1])
+		out, err := git.RunCtx(ctx, action.Cwd, nil, "rev-parse", "--verify", "--quiet", ref)
 		if err != nil || strings.TrimSpace(out) != want {
-			return fmt.Errorf("%w: %s", ErrBranchMoved, m[1])
+			return fmt.Errorf("%w: %s", ErrBranchMoved, ref)
 		}
 	}
 	return nil

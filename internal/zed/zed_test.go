@@ -232,13 +232,19 @@ func TestInitFailsLoudlyOnMalformedJSON(t *testing.T) {
 }
 
 func TestKeymapBindingIsValidJSON(t *testing.T) {
-	var v struct {
+	// Zed's keymap.json is an array of sections, each with a context.
+	var sections []struct {
+		Context  string           `json:"context"`
 		Bindings map[string][]any `json:"bindings"`
 	}
 	s := KeymapBinding()
-	if err := json.Unmarshal([]byte(s), &v); err != nil {
-		t.Fatalf("KeymapBinding() is not valid JSON: %v\n%s", err, s)
+	if err := json.Unmarshal([]byte(s), &sections); err != nil {
+		t.Fatalf("KeymapBinding() is not a JSON array of keymap sections: %v\n%s", err, s)
 	}
+	if len(sections) != 1 || sections[0].Context != "Workspace" {
+		t.Fatalf("want one Workspace section, got %+v", sections)
+	}
+	v := sections[0]
 	spawn, ok := v.Bindings["ctrl-shift-g"]
 	if !ok || len(spawn) != 2 || spawn[0] != "task::Spawn" {
 		t.Fatalf("unexpected keymap binding shape: %v", v.Bindings)
@@ -247,4 +253,123 @@ func TestKeymapBindingIsValidJSON(t *testing.T) {
 	if !ok || args["task_name"] != landfirstLabel {
 		t.Fatalf("unexpected task::Spawn args: %v", spawn[1])
 	}
+}
+
+// seedZed writes the given files into dir/.zed and returns that directory.
+func seedZed(t *testing.T, dir string, files map[string]string) string {
+	t.Helper()
+	zedDir := filepath.Join(dir, ".zed")
+	if err := os.MkdirAll(zedDir, 0o755); err != nil {
+		t.Fatalf("seeding .zed: %v", err)
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(zedDir, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("seeding %s: %v", name, err)
+		}
+	}
+	return zedDir
+}
+
+// TestInitTreatsNullAsEmpty: a file (or the context_servers field) holding
+// JSON null decodes to a nil map; assigning into it used to panic.
+func TestInitTreatsNullAsEmpty(t *testing.T) {
+	for name, settings := range map[string]string{
+		"settings null":        `null`,
+		"context_servers null": `{"theme":"One Dark","context_servers":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			zedDir := seedZed(t, dir, map[string]string{"settings.json": settings, "tasks.json": `null`})
+			if _, err := Init(dir); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			var got struct {
+				ContextServers map[string]zedContextServer `json:"context_servers"`
+			}
+			mustUnmarshalFile(t, filepath.Join(zedDir, "settings.json"), &got)
+			if !reflect.DeepEqual(got.ContextServers["landfirst"], landfirstContextServer) {
+				t.Fatalf("context_servers.landfirst = %+v", got.ContextServers["landfirst"])
+			}
+			var tasks []zedTask
+			mustUnmarshalFile(t, filepath.Join(zedDir, "tasks.json"), &tasks)
+			if len(tasks) != 1 || tasks[0].Label != landfirstLabel {
+				t.Fatalf("tasks = %+v", tasks)
+			}
+		})
+	}
+}
+
+// TestInitWritesNeitherFileWhenSettingsIsMalformed: tasks.json is merged
+// first, so it used to be rewritten before settings.json failed to parse.
+func TestInitWritesNeitherFileWhenSettingsIsMalformed(t *testing.T) {
+	dir := t.TempDir()
+	const tasks = `[{"label":"build","command":"make"}]`
+	const settings = `{ "theme": "One Dark", }`
+	zedDir := seedZed(t, dir, map[string]string{"tasks.json": tasks, "settings.json": settings})
+
+	if _, err := Init(dir); err == nil {
+		t.Fatal("expected Init to fail on malformed settings.json")
+	}
+	if got := readFile(t, filepath.Join(zedDir, "tasks.json")); string(got) != tasks {
+		t.Errorf("tasks.json was rewritten although settings.json failed:\n%s", got)
+	}
+}
+
+// TestInitLeavesNoTemporaryFiles: the atomic write renames its temporary
+// file into place, so .zed holds exactly the two files afterwards.
+func TestInitLeavesNoTemporaryFiles(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Init(dir); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, ".zed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if want := []string{"settings.json", "tasks.json"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf(".zed holds %v, want %v", names, want)
+	}
+}
+
+// TestInitRefusesLinks: a .zed directory or a file in it that is a symbolic
+// link is refused, and what it points at is left alone.
+func TestInitRefusesLinks(t *testing.T) {
+	t.Run("directory", func(t *testing.T) {
+		dir := t.TempDir()
+		outside := t.TempDir()
+		if err := os.Symlink(outside, filepath.Join(dir, ".zed")); err != nil {
+			t.Skipf("cannot create a symbolic link here: %v", err)
+		}
+		if _, err := Init(dir); err == nil {
+			t.Fatal("expected Init to refuse a .zed that is a link")
+		}
+		if entries, _ := os.ReadDir(outside); len(entries) != 0 {
+			t.Fatalf("Init wrote through the link: %v", entries)
+		}
+	})
+	t.Run("file", func(t *testing.T) {
+		dir := t.TempDir()
+		zedDir := seedZed(t, dir, nil)
+		target := filepath.Join(t.TempDir(), "elsewhere.json")
+		const original = `{"keep":"me"}`
+		if err := os.WriteFile(target, []byte(original), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(zedDir, "settings.json")); err != nil {
+			t.Skipf("cannot create a symbolic link here: %v", err)
+		}
+		if _, err := Init(dir); err == nil {
+			t.Fatal("expected Init to refuse a settings.json that is a link")
+		}
+		if got := readFile(t, target); string(got) != original {
+			t.Fatalf("link target changed: %s", got)
+		}
+		if _, err := os.Stat(filepath.Join(zedDir, "tasks.json")); !os.IsNotExist(err) {
+			t.Fatalf("tasks.json was written although Init refused: %v", err)
+		}
+	})
 }

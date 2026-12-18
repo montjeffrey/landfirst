@@ -26,22 +26,29 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
 
 	"github.com/montjeffrey/landfirst/internal/engine"
+	"github.com/montjeffrey/landfirst/internal/tui"
 )
 
-// mcpProtocolVersion is only ever used as a fallback for a client that
-// omits protocolVersion from its own initialize params - handleInitialize
-// otherwise just echoes back whatever the client requested. This server
-// implements no version-specific MCP behavior (initialize/tools.list/
-// tools.call/notifications.initialized have been stable across MCP
-// revisions), so there is no real negotiation to do; echoing avoids
-// hardcoding a version string this binary would otherwise need updating
-// forever.
+// mcpProtocolVersion is the newest MCP revision this server answers to.
+// initialize, tools/list, tools/call and notifications/initialized - all this
+// server uses - are the same in every revision in mcpProtocolVersions, so a
+// client asking for one of those gets it back. For any other request the spec
+// requires the server to answer with a version it does support (the latest),
+// and leave the client to decide; echoing whatever was asked would claim
+// support for revisions this server was never checked against.
 const mcpProtocolVersion = "2025-06-18"
+
+var mcpProtocolVersions = map[string]bool{
+	"2025-06-18": true,
+	"2025-03-26": true,
+	"2024-11-05": true,
+}
 
 type MCPServer struct {
 	eng     engine.Engine
@@ -117,33 +124,40 @@ var mcpTools = []mcpTool{
 // calls the next - there is no pipelining to exploit the way a batching LSP
 // client might, so the extra goroutine-per-request machinery server.go
 // carries for that reason has nothing to buy here.
+//
+// Lines are read in a goroutine of their own, as server.go's frames are, so a
+// canceled ctx (Ctrl-C) ends Run even while a read of stdin is blocked.
 func (s *MCPServer) Run(ctx context.Context, in io.Reader, out io.Writer) error {
 	s.out = out
-	scanner := bufio.NewScanner(in)
-	// A Snapshot/Graph result returned as a tool's own request is small
-	// (unitId, stage, limit/branches/all), but bufio.Scanner's 64KiB default
-	// token limit is easy to imagine a client exceeding with a large pasted
-	// argument; raised defensively since the cost is one slice.
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lines := make(chan frameOrErr)
+	go readLines(ctx, in, lines)
 
-	for scanner.Scan() {
+	for {
+		var l frameOrErr
 		select {
 		case <-ctx.Done():
 			return nil
-		default:
+		case l = <-lines:
+		}
+		if l.err != nil {
+			if errors.Is(l.err, io.EOF) {
+				return nil
+			}
+			return l.err
 		}
 		if s.isBroken() {
 			return nil
 		}
 
-		line := scanner.Bytes()
-		if len(bytes.TrimSpace(line)) == 0 {
+		if len(bytes.TrimSpace(l.frame)) == 0 {
 			continue // blank keep-alive line - nothing to do
 		}
 
-		var req rpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			s.writeResponse(nullID, nil, &rpcError{Code: codeParseError, Message: err.Error()})
+		req, rpcErr := parseRequest(l.frame)
+		if rpcErr != nil {
+			s.writeResponse(req.ID, nil, rpcErr)
 			continue
 		}
 		if req.isNotification() {
@@ -154,10 +168,40 @@ func (s *MCPServer) Run(ctx context.Context, in io.Reader, out io.Writer) error 
 		}
 		s.handle(ctx, req)
 	}
-	return scanner.Err()
+}
+
+// readLines sends each line of in, then the error that ended them (io.EOF for
+// a clean end), until ctx is done. A line over maxFrameBytes ends the stream
+// with bufio.ErrTooLong: a tool call is a few hundred bytes.
+func readLines(ctx context.Context, in io.Reader, out chan<- frameOrErr) {
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), maxFrameBytes)
+	send := func(l frameOrErr) bool {
+		select {
+		case out <- l:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	for sc.Scan() {
+		if !send(frameOrErr{frame: append([]byte(nil), sc.Bytes()...)}) {
+			return
+		}
+	}
+	err := sc.Err()
+	if err == nil {
+		err = io.EOF
+	}
+	send(frameOrErr{err: err})
 }
 
 func (s *MCPServer) handle(ctx context.Context, req rpcRequest) {
+	defer func() {
+		if p := recover(); p != nil {
+			s.writeResponse(req.ID, nil, &rpcError{Code: codeInternalError, Message: fmt.Sprintf("internal error: %v", p)})
+		}
+	}()
 	switch req.Method {
 	case "initialize":
 		s.handleInitialize(req)
@@ -194,9 +238,9 @@ type mcpInitializeResult struct {
 func (s *MCPServer) handleInitialize(req rpcRequest) {
 	var p mcpInitializeParams
 	_ = json.Unmarshal(req.Params, &p) // best-effort: an unparsable/absent params falls through to the default below
-	version := p.ProtocolVersion
-	if version == "" {
-		version = mcpProtocolVersion
+	version := mcpProtocolVersion
+	if mcpProtocolVersions[p.ProtocolVersion] {
+		version = p.ProtocolVersion
 	}
 	s.writeResponse(req.ID, mcpInitializeResult{
 		ProtocolVersion: version,
@@ -222,13 +266,17 @@ type mcpCallResult struct {
 
 // handleToolsCall routes to the one dispatcher method mcpTools above names,
 // then draws a line the rest of this package does not have to: a bad tool
-// name or unparsable params is a protocol-level problem (JSON-RPC error,
-// same as server.go's toRPCError for invalidParamsError), but an Engine
-// error from a *valid* call (no such unitId, a git failure) is reported
-// inside a successful result with isError:true instead - the MCP
-// convention for a tool that ran but failed, so the calling model sees the
-// failure text and can react to it instead of the call simply erroring out
-// from underneath it.
+// name or invalid arguments (unparsable, an unknown field, a missing unitId)
+// is a protocol-level problem - a -32602 JSON-RPC error, as the MCP spec
+// lists for both, via server.go's toRPCError - but an Engine error from a
+// *valid* call (no such unitId, a git failure) is reported inside a
+// successful result with isError:true instead - the MCP convention for a
+// tool that ran but failed, so the calling model sees the failure text and
+// can react to it instead of the call simply erroring out from underneath it.
+//
+// The result text is JSON, escaped the way encode escapes the whole message:
+// it reaches a model as text, and a bidi override or control character in a
+// branch name must reach it as \uXXXX, not raw.
 func (s *MCPServer) handleToolsCall(ctx context.Context, req rpcRequest) {
 	var p mcpCallParams
 	if err := json.Unmarshal(req.Params, &p); err != nil {
@@ -251,8 +299,13 @@ func (s *MCPServer) handleToolsCall(ctx context.Context, req rpcRequest) {
 		s.writeResponse(req.ID, nil, &rpcError{Code: codeInvalidParams, Message: "unknown tool: " + p.Name})
 		return
 	}
+	var ip *invalidParamsError
+	if errors.As(err, &ip) {
+		s.writeResponse(req.ID, nil, toRPCError(err))
+		return
+	}
 	if err != nil {
-		s.writeResponse(req.ID, mcpCallResult{Content: []mcpContent{{Type: "text", Text: err.Error()}}, IsError: true}, nil)
+		s.writeResponse(req.ID, mcpCallResult{Content: []mcpContent{{Type: "text", Text: tui.Sanitize(err.Error())}}, IsError: true}, nil)
 		return
 	}
 
@@ -260,11 +313,10 @@ func (s *MCPServer) handleToolsCall(ctx context.Context, req rpcRequest) {
 	if err != nil {
 		// result is always a protocol.* type built by dispatch.go from a
 		// live Engine call - none of those can hold anything JSON can't
-		// encode. Mirrors engine.go's own revisionOf panic for the same
-		// reason.
+		// encode. handle's recover turns this into an internal-error reply.
 		panic(fmt.Sprintf("serve: mcp tool result is not JSON-encodable: %v", err))
 	}
-	s.writeResponse(req.ID, mcpCallResult{Content: []mcpContent{{Type: "text", Text: string(text)}}}, nil)
+	s.writeResponse(req.ID, mcpCallResult{Content: []mcpContent{{Type: "text", Text: string(tui.EscapeJSON(text))}}}, nil)
 }
 
 func (s *MCPServer) writeResponse(id json.RawMessage, result any, rpcErr *rpcError) {
@@ -272,7 +324,7 @@ func (s *MCPServer) writeResponse(id json.RawMessage, result any, rpcErr *rpcErr
 	if rpcErr == nil {
 		resp.Result = result
 	}
-	b, err := json.Marshal(resp)
+	b, err := encode(resp)
 	if err != nil {
 		panic(fmt.Sprintf("serve: mcp response is not JSON-encodable: %v", err))
 	}

@@ -164,13 +164,43 @@ func openEngine() (engine.Engine, int) {
 	return eng, 0
 }
 
+// parseArgs parses a subcommand's flags. -h is a request, not a mistake: the
+// usage is printed and the exit code is 0. None of these subcommands takes a
+// positional argument, so one is refused rather than ignored.
+func parseArgs(fs *flag.FlagSet, args []string) (code int, ok bool) {
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0, false
+		}
+		return 2, false
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "landfirst %s: unexpected argument %q\n", fs.Name(), tui.Sanitize(fs.Arg(0)))
+		fs.Usage()
+		return 2, false
+	}
+	return 0, true
+}
+
+// interruptContext is canceled by the first Ctrl-C, which asks the server to
+// stop once anything already running has finished. The second Ctrl-C is not
+// caught: it ends the process at once, as it would any other.
+func interruptContext() (context.Context, context.CancelFunc) {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
+	return ctx, stop
+}
+
 // runServe backs `landfirst serve`. Only -stdio exists; naming no transport is a
 // usage error rather than a guess.
 func runServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	stdio := fs.Bool("stdio", false, "speak the landfirst/* JSON-RPC 2.0 protocol over stdin/stdout")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseArgs(fs, args); !ok {
+		return code
 	}
 	if !*stdio {
 		fmt.Fprintln(os.Stderr, "landfirst serve: -stdio is required")
@@ -183,7 +213,7 @@ func runServe(args []string) int {
 	}
 	defer eng.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := interruptContext()
 	defer stop()
 
 	if err := serve.NewServer(eng, buildVersion()).Run(ctx, os.Stdin, os.Stdout); err != nil {
@@ -197,8 +227,8 @@ func runServe(args []string) int {
 // internal/serve/mcp.go for why its framing differs from serve's.
 func runMCP(args []string) int {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseArgs(fs, args); !ok {
+		return code
 	}
 
 	eng, code := openEngine()
@@ -207,7 +237,7 @@ func runMCP(args []string) int {
 	}
 	defer eng.Close()
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := interruptContext()
 	defer stop()
 
 	if err := serve.NewMCPServer(eng, buildVersion()).Run(ctx, os.Stdin, os.Stdout); err != nil {
@@ -232,8 +262,8 @@ func runZed(args []string) int {
 // written: Zed keymaps are one user-level file, not a per-project one.
 func runZedInit(args []string) int {
 	fs := flag.NewFlagSet("zed init", flag.ContinueOnError)
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if code, ok := parseArgs(fs, args); !ok {
+		return code
 	}
 
 	cwd, err := os.Getwd()

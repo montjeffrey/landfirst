@@ -96,6 +96,14 @@ type engine struct {
 	// goroutine swaps in a newer snapshot midway through.
 	snap *protocol.Snapshot
 
+	// writeMu serializes every call that changes the repository (Execute and
+	// Worktrees().Add/Remove/Prune) from its checks through the run to the
+	// refresh after it. Without it two writes checked against the same
+	// snapshot could both pass and then run against each other's result:
+	// three concurrent worktree adds hit git's config lock and left a branch
+	// behind that the returned revision did not show. Reads never take it.
+	writeMu sync.Mutex
+
 	// watchFallback records whether the watcher started by Watch (watch.go)
 	// is running in poll-fallback mode. Deliberately its own atomic instead
 	// of being folded under mu above: mu's documented contract is "guards

@@ -33,24 +33,32 @@ var landfirstContextServer = zedContextServer{
 // object keys alphabetically on the way back out, so re-running zed init
 // may reorder (never remove or change the value of) unrelated top-level
 // keys and context_servers entries.
-func mergeSettings(path string) (existed bool, err error) {
+func mergeSettings(path string) (out []byte, existed bool, err error) {
 	data, existed, err := readIfExists(path)
 	if err != nil {
-		return existed, err
+		return nil, existed, err
 	}
 
 	settings := map[string]json.RawMessage{}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &settings); err != nil {
-			return existed, fmt.Errorf("zed: %s does not contain a JSON object: %w (note: Zed's own settings.json tolerates comments, but zed init's JSON parser does not - remove them, or add context_servers.landfirst by hand per docs/zed.md)", path, err)
+			return nil, existed, fmt.Errorf("zed: %s does not contain a JSON object: %w (note: Zed's own settings.json tolerates comments, but zed init's JSON parser does not - remove them, or add context_servers.landfirst by hand per docs/zed.md)", path, err)
 		}
+	}
+	// A file holding only `null` decodes to a nil map; treat it as empty.
+	if settings == nil {
+		settings = map[string]json.RawMessage{}
 	}
 
 	contextServers := map[string]json.RawMessage{}
 	if raw, ok := settings["context_servers"]; ok {
 		if err := json.Unmarshal(raw, &contextServers); err != nil {
-			return existed, fmt.Errorf("zed: %s field \"context_servers\" is not a JSON object: %w", path, err)
+			return nil, existed, fmt.Errorf("zed: %s field \"context_servers\" is not a JSON object: %w", path, err)
 		}
+	}
+	// "context_servers": null decodes to a nil map too.
+	if contextServers == nil {
+		contextServers = map[string]json.RawMessage{}
 	}
 
 	entry, err := json.Marshal(landfirstContextServer)
@@ -65,5 +73,5 @@ func mergeSettings(path string) (existed bool, err error) {
 	}
 	settings["context_servers"] = csEncoded
 
-	return existed, writeIndentedJSON(path, settings)
+	return indentedJSON(path, settings), existed, nil
 }

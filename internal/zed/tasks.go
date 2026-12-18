@@ -43,16 +43,16 @@ var landfirstTask = zedTask{
 // Every other array element is round-tripped as json.RawMessage, decoded
 // only as far as reading its own "label" field, so its other fields and key
 // order survive unchanged.
-func mergeTasks(path string) (existed bool, err error) {
+func mergeTasks(path string) (out []byte, existed bool, err error) {
 	data, existed, err := readIfExists(path)
 	if err != nil {
-		return existed, err
+		return nil, existed, err
 	}
 
 	var tasks []json.RawMessage
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &tasks); err != nil {
-			return existed, fmt.Errorf("zed: %s does not contain a JSON array of tasks: %w (fix or delete it, then run zed init again)", path, err)
+			return nil, existed, fmt.Errorf("zed: %s does not contain a JSON array of tasks: %w (fix or delete it, then run zed init again)", path, err)
 		}
 	}
 
@@ -67,7 +67,7 @@ func mergeTasks(path string) (existed bool, err error) {
 			Label string `json:"label"`
 		}
 		if err := json.Unmarshal(raw, &peek); err != nil {
-			return existed, fmt.Errorf("zed: %s entry %d is not a JSON object with a \"label\" field: %w", path, i, err)
+			return nil, existed, fmt.Errorf("zed: %s entry %d is not a JSON object with a \"label\" field: %w", path, i, err)
 		}
 		if peek.Label == landfirstLabel {
 			tasks[i] = entry
@@ -79,5 +79,5 @@ func mergeTasks(path string) (existed bool, err error) {
 		tasks = append(tasks, entry)
 	}
 
-	return existed, writeIndentedJSON(path, tasks)
+	return indentedJSON(path, tasks), existed, nil
 }

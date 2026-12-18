@@ -247,7 +247,7 @@ type DecisionTree struct {
 type ExecuteRequest struct {
 	ActionID     string `json:"actionId"`
 	Revision     string `json:"revision"`     // must equal the snapshot's current revision, else stale
-	Confirmation string `json:"confirmation"` // sha256 of the action's own argv, joined by \x00 - proves the caller displayed the exact argv
+	Confirmation string `json:"confirmation"` // sha256 of the action's own argv, joined by \x00 - proves the argv is unchanged, not that a person approved it
 }
 
 type ExecuteResult struct {

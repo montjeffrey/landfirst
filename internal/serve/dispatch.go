@@ -1,9 +1,12 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 
 	"github.com/montjeffrey/landfirst/internal/engine"
 	"github.com/montjeffrey/landfirst/internal/protocol"
@@ -34,12 +37,22 @@ func (e *invalidParamsError) Error() string { return e.msg }
 // member as "leave v at its zero value" (every params struct below has a
 // zero value that is a valid "nothing specified") rather than an error -
 // json.Unmarshal itself would reject a zero-length input.
+//
+// Unknown fields and trailing data are refused: these params drive commands
+// that change the repository, and a misspelled field ("revison") silently
+// left at its zero value is a request that means something other than what
+// the client sent.
 func unmarshalParams(raw json.RawMessage, v any) error {
-	if len(raw) == 0 {
+	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
 		return &invalidParamsError{err.Error()}
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return &invalidParamsError{"params: unexpected data after the object"}
 	}
 	return nil
 }
@@ -65,6 +78,9 @@ func (d *dispatcher) snapshot(ctx context.Context, raw json.RawMessage) (any, er
 		// ok
 	default:
 		return nil, &invalidParamsError{fmt.Sprintf("stage must be %q or %q, got %q", protocol.StageFast, protocol.StageFull, p.Stage)}
+	}
+	if p.MaxPairs < 0 {
+		return nil, &invalidParamsError{fmt.Sprintf("maxPairs must not be negative, got %d", p.MaxPairs)}
 	}
 	return d.eng.Snapshot(ctx, engine.SnapshotOptions{Stage: p.Stage, MaxPairs: p.MaxPairs})
 }
@@ -120,11 +136,15 @@ func (d *dispatcher) worktreeRemove(ctx context.Context, raw json.RawMessage) (a
 	return d.eng.Worktrees().Remove(ctx, p)
 }
 
-// worktreePrune ignores raw: Prune takes no parameters. Not in the plan's
+// worktreePrune takes no parameters; any it is sent are refused like any other
+// unknown field. Not in the plan's
 // own method table (only worktree/add and worktree/remove are listed there)
 // but WorktreeService exports it alongside Add/Remove and the task this
 // package was built against asked for it explicitly - see server.go's
 // method table comment.
-func (d *dispatcher) worktreePrune(ctx context.Context, _ json.RawMessage) (any, error) {
+func (d *dispatcher) worktreePrune(ctx context.Context, raw json.RawMessage) (any, error) {
+	if err := unmarshalParams(raw, &struct{}{}); err != nil {
+		return nil, err
+	}
 	return d.eng.Worktrees().Prune(ctx)
 }
