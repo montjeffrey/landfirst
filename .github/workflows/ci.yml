@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
 
       # The tests build real repositories, so they need an identity. Without
@@ -50,7 +50,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
       # ubuntu-22.04 ships git 2.34, which lacks `merge-tree --write-tree`.
       # This job keeps the legacy conflict path honest.
@@ -71,7 +71,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: false
       # Pinned like gitleaks below: built from source at a fixed version, so the
       # checksum database vouches for it and no third-party action is trusted.
